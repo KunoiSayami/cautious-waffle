@@ -150,14 +150,26 @@ curl -X POST -H 'Content-Type: application/json' \
      http://127.0.0.1:21336/db5770ec-750b-4dd9-9fe2-2bf374b0ab50
 ```
 
+### Update responses
+
+Both update endpoints return a single line of plain text, such as `updated`, after
+processing a request. The `X-DNS-Update-Status` response header carries the same value.
+A relay reports the upstream's result.
+
+| Result | Meaning |
+| --- | --- |
+| `updated` | Cloudflare confirmed that at least one DNS record was created or changed. |
+| `unchanged` | All matching records already had the requested IP. |
+| `failed` | No change was confirmed and at least one DNS operation failed, or the relay exhausted its upstreams. |
+| `unknown` | An upstream returned 2xx without a recognized update result, such as an older server. |
+
+Processed requests return `200 OK`, except a relay that exhausts its upstreams returns
+`503 Service Unavailable`. The update endpoints return `400` for a malformed UUID and
+`403` for an unknown UUID or a missing IP address.
+
 ### `GET /`
 
-Returns the running version.
-
-Responses are `200` on success, `400` if the UUID is malformed, `403` if it is unknown or
-no IP could be determined, and `503` if a relay failed to reach any upstream. A `200` means
-the request was accepted — it does not imply a record was rewritten, since unchanged
-addresses are skipped. Any other path returns `403`.
+Returns the running version. Unmatched paths return `403`.
 
 ### Query endpoint
 

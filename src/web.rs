@@ -1,9 +1,9 @@
 pub mod v1 {
-    use crate::cloudflare::ApiRequest;
+    use crate::cloudflare::{ApiRequest, DNS_UPDATE_STATUS, UpdateStatus};
     use crate::datastructures::PostData;
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
-    use axum::response::IntoResponse;
+    use axum::response::{IntoResponse, Response};
     use axum::{Extension, Json};
     use headers::HeaderMap;
     use log::{info, warn};
@@ -14,11 +14,6 @@ pub mod v1 {
 
     const BAD_REQUEST: (StatusCode, &str) = (StatusCode::BAD_REQUEST, "400 Bad request\n");
     const FORBIDDEN: (StatusCode, &str) = (StatusCode::FORBIDDEN, "403 Forbidden\n");
-    const SERVICE_UNAVAILABLE: (StatusCode, &str) = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "500 Services Unavailable\n",
-    );
-    const OK: (StatusCode, &str) = (StatusCode::OK, "200 OK\n");
 
     pub async fn get(
         Path(id): Path<String>,
@@ -76,10 +71,10 @@ pub mod v1 {
         data: Option<PostData>,
         api: Arc<RwLock<ApiRequest>>,
         headers: HeaderMap,
-    ) -> impl IntoResponse {
+    ) -> Response {
         // Check uuid validity
         if uuid::Uuid::from_str(&id).is_err() {
-            return BAD_REQUEST;
+            return BAD_REQUEST.into_response();
         }
 
         // Configure file
@@ -95,7 +90,7 @@ pub mod v1 {
         let ret = match data {
             None => {
                 if header_ip.is_empty() {
-                    return FORBIDDEN;
+                    return FORBIDDEN.into_response();
                 }
                 api.request(&id, header_ip.clone()).await
             }
@@ -103,22 +98,25 @@ pub mod v1 {
         };
 
         match ret {
-            Ok(ret) => {
-                if ret {
-                    if !header_ip.is_empty() && data.is_none() {
+            Ok(status) => {
+                if status == UpdateStatus::Updated {
+                    if api.is_relay() {
+                        info!("{id} IP updated via relay");
+                    } else if !header_ip.is_empty() && data.is_none() {
                         info!("{id} IP updated (via {header_ip})");
                     } else {
                         info!("{id} IP updated");
                     }
                 }
-                // Check is relay and is success
-                if !api.is_relay() || ret {
-                    OK
+                let code = if api.is_relay() && status == UpdateStatus::Failed {
+                    StatusCode::SERVICE_UNAVAILABLE
                 } else {
-                    SERVICE_UNAVAILABLE
-                }
+                    StatusCode::OK
+                };
+                let status = status.as_str();
+                (code, [(DNS_UPDATE_STATUS, status)], format!("{status}\n")).into_response()
             }
-            Err(e) => e.into_response(),
+            Err(e) => e.into_response().into_response(),
         }
     }
 }

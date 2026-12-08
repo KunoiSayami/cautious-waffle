@@ -38,6 +38,40 @@ mod api {
 
     pub const DEFAULT_COLUMN: &str = "X-Real-IP";
 
+    pub const DNS_UPDATE_STATUS: &str = "x-dns-update-status";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum UpdateStatus {
+        Updated,
+        Unchanged,
+        Failed,
+        Unknown,
+    }
+
+    impl UpdateStatus {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Updated => "updated",
+                Self::Unchanged => "unchanged",
+                Self::Failed => "failed",
+                Self::Unknown => "unknown",
+            }
+        }
+
+        fn from_upstream(response: &reqwest::Response) -> Self {
+            match response
+                .headers()
+                .get(DNS_UPDATE_STATUS)
+                .map(|value| value.as_bytes())
+            {
+                Some(b"updated") => Self::Updated,
+                Some(b"unchanged") => Self::Unchanged,
+                Some(b"failed") => Self::Failed,
+                _ => Self::Unknown,
+            }
+        }
+    }
+
     /// The DNS record type an address maps to: IPv4 to `A`, IPv6 to `AAAA`.
     ///
     /// The variant names are the wire values Cloudflare expects, so they keep
@@ -89,7 +123,7 @@ mod api {
             zone_id: &str,
             session: &reqwest::Client,
             record_type: RecordType,
-        ) -> anyhow::Result<bool> {
+        ) -> anyhow::Result<()> {
             let resp = session
                 .put(
                     format!(
@@ -102,7 +136,7 @@ mod api {
                 .send()
                 .await
                 .map_err(|e| anyhow!("Got error while update DNS record: {e:?}"))?;
-            Ok(resp.status().is_success())
+            Self::check_write_response(resp).await
         }
 
         pub fn name(&self) -> &str {
@@ -169,7 +203,7 @@ mod api {
             name: &str,
             content: &str,
             record_type: RecordType,
-        ) -> anyhow::Result<bool> {
+        ) -> anyhow::Result<()> {
             let resp = client
                 .post(format!(
                     "{CLOUDFLARE_API_PREFIX}/zones/{zone_id}/dns_records"
@@ -184,7 +218,18 @@ mod api {
                 .send()
                 .await
                 .map_err(|e| anyhow!("Got error while create DNS record: {e:?}"))?;
-            Ok(resp.status().is_success())
+            Self::check_write_response(resp).await
+        }
+
+        async fn check_write_response(response: reqwest::Response) -> anyhow::Result<()> {
+            let response: CloudFlareResult = response.error_for_status()?.json().await?;
+            if !response.success() {
+                return Err(anyhow!(
+                    "Cloudflare DNS write failed: {:?}",
+                    response.errors()
+                ));
+            }
+            Ok(())
         }
 
         pub fn set_content(&mut self, content: String) {
@@ -333,30 +378,33 @@ mod api {
     }
 
     impl ApiRequest {
-        pub async fn process_relay(&self, uuid: &String, new_ip: String) -> Result<bool, ApiError> {
+        async fn process_relay(&self, uuid: &str, new_ip: String) -> UpdateStatus {
             let data = PostData::new(new_ip);
-            let mut update = false;
             for upstream in self.relay.target() {
-                if let Ok(status) = self
+                let response = self
                     .client
                     .post(format!("{}{}", upstream, uuid))
                     .json(&data)
                     .send()
-                    .await
-                    .map(|ret| ret.status())
-                    .inspect_err(|e| error!("{e}"))
-                {
-                    if status.is_success() {
-                        update = true;
-                        break;
+                    .await;
+                match response {
+                    Ok(response) if response.status().is_success() => {
+                        let status = UpdateStatus::from_upstream(&response);
+                        if status != UpdateStatus::Failed {
+                            return status;
+                        }
+                        error!("DNS update failed at upstream {upstream}");
                     }
-                    error!("Post to {upstream} unsuccessful: {status:?}")
+                    Ok(response) => {
+                        error!("Post to {upstream} unsuccessful: {}", response.status())
+                    }
+                    Err(e) => error!("{e}"),
                 }
             }
-            Ok(update)
+            UpdateStatus::Failed
         }
 
-        pub async fn request(&self, uuid: &String, new_ip: String) -> Result<bool, ApiError> {
+        pub async fn request(&self, uuid: &str, new_ip: String) -> Result<UpdateStatus, ApiError> {
             if self.relay.enabled() {
                 let uuid = self
                     .relay
@@ -364,7 +412,7 @@ mod api {
                     .get(uuid)
                     .ok_or_else(ApiError::forbidden)?;
 
-                return self.process_relay(uuid, new_ip).await;
+                return Ok(self.process_relay(uuid, new_ip).await);
             }
 
             // The address family decides which record type to touch, so an
@@ -380,6 +428,7 @@ mod api {
             let zones = self.mapper.get(uuid).ok_or_else(ApiError::forbidden)?;
 
             let mut updated = false;
+            let mut failed = false;
 
             for zone in zones {
                 let record = match DNSRecord::fetch_dns_record(
@@ -392,7 +441,10 @@ mod api {
                 .inspect_err(|e| error!("{e}"))
                 {
                     Ok(record) => record,
-                    Err(_) => continue,
+                    Err(_) => {
+                        failed = true;
+                        continue;
+                    }
                 };
 
                 let ret = match record {
@@ -422,17 +474,23 @@ mod api {
                     }
                 };
 
-                ret.inspect(|ret| {
-                    if *ret && !updated {
-                        updated = true;
-                        info!("Update {uuid} {record_type} record to {new_ip}");
+                match ret {
+                    Ok(()) => updated = true,
+                    Err(e) => {
+                        failed = true;
+                        error!("Processing: {} {} {e}", zone.domain(), zone.zone());
                     }
-                })
-                .inspect_err(|e| error!("Processing: {} {} {e}", zone.domain(), zone.zone()))
-                .ok();
+                }
             }
 
-            Ok(updated)
+            if updated {
+                info!("Update {uuid} {record_type} record to {new_ip}");
+                Ok(UpdateStatus::Updated)
+            } else if failed {
+                Ok(UpdateStatus::Failed)
+            } else {
+                Ok(UpdateStatus::Unchanged)
+            }
         }
 
         pub fn is_relay(&self) -> bool {
@@ -460,6 +518,43 @@ mod api {
         }
         pub fn column(&self) -> &str {
             &self.column
+        }
+    }
+
+    #[cfg(test)]
+    mod update_status_tests {
+        use super::{DNS_UPDATE_STATUS, DNSRecord, UpdateStatus};
+
+        #[test]
+        fn relay_reports_only_recognized_update_results() {
+            for (header, expected) in [
+                (Some("updated"), UpdateStatus::Updated),
+                (Some("unchanged"), UpdateStatus::Unchanged),
+                (Some("failed"), UpdateStatus::Failed),
+                (Some("unexpected"), UpdateStatus::Unknown),
+                (None, UpdateStatus::Unknown),
+            ] {
+                let mut response = axum::http::Response::builder().status(200);
+                if let Some(header) = header {
+                    response = response.header(DNS_UPDATE_STATUS, header);
+                }
+                let response = reqwest::Response::from(response.body("200 OK\n").unwrap());
+                assert_eq!(UpdateStatus::from_upstream(&response), expected);
+            }
+        }
+
+        #[tokio::test]
+        async fn dns_write_requires_cloudflare_success() {
+            for (body, expected) in [
+                (r#"{"success":true,"result":{},"errors":[]}"#, true),
+                (r#"{"success":false,"result":null,"errors":[]}"#, false),
+            ] {
+                let response = reqwest::Response::from(axum::http::Response::new(body));
+                assert_eq!(
+                    DNSRecord::check_write_response(response).await.is_ok(),
+                    expected
+                );
+            }
         }
     }
 }
@@ -509,7 +604,7 @@ mod api_error {
     }
 }
 
-pub use api::ApiRequest;
+pub use api::{ApiRequest, DNS_UPDATE_STATUS, UpdateStatus};
 pub use api_error::ApiError;
 
 #[cfg(test)]
